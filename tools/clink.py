@@ -7,7 +7,7 @@ import logging
 import re
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -51,7 +51,7 @@ class _CLinkJob:
     role_name: str
     client_config: ResolvedCLIClient
     role_config: ResolvedCLIRole
-    request: "CLinkRequest"
+    request: CLinkRequest
     arguments: dict[str, Any]
     model_context: Any
     continuation_id: str | None
@@ -64,7 +64,7 @@ class _CLinkJob:
     resume_prompt_text: str | None
     files: list[str]
     images: list[str]
-    task: "asyncio.Task[None] | None" = None
+    task: asyncio.Task[None] | None = None
     final_response_json: str | None = None
     final_error_json: str | None = None
     finalized: bool = False
@@ -309,6 +309,17 @@ class CLinkTool(SimpleTool):
         system_prompt_text = role_config.prompt_path.read_text(encoding="utf-8")
         include_system_prompt = not self._use_external_system_prompt(client_config)
 
+        # A prompt.txt in the request carries the real instructions while `prompt` may
+        # only be a short pointer. Remember its contents before _prepare_prompt_for_role
+        # consumes it (that path removes the file from the request).
+        prompt_file_content: str | None = None
+        if absolute_file_paths:
+            try:
+                prompt_file_content, _ = self.handle_prompt_file(absolute_file_paths)
+            except Exception:
+                logger.debug("Failed to read prompt.txt for clink resume", exc_info=True)
+                prompt_file_content = None
+
         try:
             prompt_text = await self._prepare_prompt_for_role(
                 request,
@@ -320,6 +331,9 @@ class CLinkTool(SimpleTool):
             logger.exception("Failed to prepare clink prompt")
             self._raise_tool_error(f"Failed to prepare prompt: {exc}")
 
+        # prompt.txt was consumed above; keep the rest of the files for reference rendering.
+        remaining_files = self.get_request_files(request)
+
         session_key = self._cli_session_key(client_config, role_config)
         native_resume_supported = self._supports_native_resume(client_config)
         resume_session_id: str | None = None
@@ -328,9 +342,13 @@ class CLinkTool(SimpleTool):
         if continuation_id and native_resume_supported and not request.fresh_session:
             resume_session_id = self._lookup_resume_session(continuation_id, session_key)
             if resume_session_id:
-                raw_prompt = self._extract_incremental_prompt(arguments, request)
+                raw_prompt = self._extract_incremental_prompt(
+                    arguments,
+                    request,
+                    prompt_file_content=prompt_file_content,
+                )
                 if raw_prompt:
-                    resume_prompt_text = self._prepare_resume_prompt(raw_prompt, absolute_file_paths)
+                    resume_prompt_text = self._prepare_resume_prompt(raw_prompt, remaining_files)
                 else:
                     # No clean incremental prompt available: fall back to the classic
                     # full-history request rather than replaying history twice.
@@ -358,7 +376,7 @@ class CLinkTool(SimpleTool):
             system_prompt_text=system_prompt_text,
             resume_session_id=resume_session_id,
             resume_prompt_text=resume_prompt_text,
-            files=absolute_file_paths,
+            files=remaining_files,
             images=images,
         )
 
@@ -564,7 +582,9 @@ class CLinkTool(SimpleTool):
             job.final_response_json = self._build_job_output(job, result, session_resumed)
         except Exception as exc:
             logger.exception("Failed to assemble clink job %s output", job.job_id)
-            error_output = ToolOutput(status="error", content=f"clink job output assembly failed: {exc}", content_type="text")
+            error_output = ToolOutput(
+                status="error", content=f"clink job output assembly failed: {exc}", content_type="text"
+            )
             job.final_error_json = error_output.model_dump_json()
         finally:
             job.finalized = True
@@ -662,8 +682,21 @@ class CLinkTool(SimpleTool):
             logger.debug("Failed to look up CLI session for thread %s", thread_id, exc_info=True)
             return None
 
-    def _extract_incremental_prompt(self, arguments: dict[str, Any], request: CLinkRequest) -> str | None:
-        """Return the current turn's prompt only, without reconstructed history."""
+    def _extract_incremental_prompt(
+        self,
+        arguments: dict[str, Any],
+        request: CLinkRequest,
+        *,
+        prompt_file_content: str | None = None,
+    ) -> str | None:
+        """Return the current turn's prompt only, without reconstructed history.
+
+        A prompt.txt file holds the effective request while the ``prompt`` field may be
+        a short pointer to it, so its contents win when present.
+        """
+        if prompt_file_content and prompt_file_content.strip():
+            return prompt_file_content.strip()
+
         raw_prompt = arguments.get("_raw_prompt")
         if isinstance(raw_prompt, str) and raw_prompt.strip():
             return raw_prompt.strip()
@@ -698,7 +731,9 @@ class CLinkTool(SimpleTool):
         if not native_resume_supported:
             return
 
-        active_thread_id = continuation_id or (continuation_offer.get("continuation_id") if continuation_offer else None)
+        active_thread_id = continuation_id or (
+            continuation_offer.get("continuation_id") if continuation_offer else None
+        )
         if not active_thread_id:
             return
 
