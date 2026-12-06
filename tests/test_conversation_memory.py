@@ -771,5 +771,48 @@ class TestConversationFlow:
                 assert large_file in history
 
 
+def test_fresh_session_not_persisted_in_initial_context():
+    """fresh_session is a per-call switch and must not leak into later turns.
+
+    Otherwise a single ``fresh_session=true`` call would be replayed into every
+    follow-up of that thread, permanently preventing native session resumption.
+    """
+    thread_id = create_thread(
+        "clink",
+        {"prompt": "Review", "cli_name": "claude", "fresh_session": True, "continuation_id": "abc"},
+    )
+
+    context = get_thread(thread_id)
+    assert context is not None
+    assert "fresh_session" not in context.initial_context
+    assert "continuation_id" not in context.initial_context
+    assert context.initial_context["cli_name"] == "claude"
+
+
+def test_job_control_fields_not_persisted_in_initial_context():
+    """job_id / wait_seconds / cancel_job are per-call controls.
+
+    Persisting them would make every later turn of the thread poll a stale job
+    (or cancel it) instead of running the actual request.
+    """
+    thread_id = create_thread(
+        "clink",
+        {
+            "prompt": "Review",
+            "cli_name": "claude",
+            "job_id": "11111111-1111-1111-1111-111111111111",
+            "wait_seconds": 5,
+            "cancel_job": True,
+        },
+    )
+
+    context = get_thread(thread_id)
+    assert context is not None
+    assert "job_id" not in context.initial_context
+    assert "wait_seconds" not in context.initial_context
+    assert "cancel_job" not in context.initial_context
+    assert context.initial_context["cli_name"] == "claude"
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

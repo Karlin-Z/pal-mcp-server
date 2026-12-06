@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
+import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -25,11 +29,56 @@ logger = logging.getLogger(__name__)
 MAX_RESPONSE_CHARS = 20_000
 SUMMARY_PATTERN = re.compile(r"<SUMMARY>(.*?)</SUMMARY>", re.IGNORECASE | re.DOTALL)
 
+# Long reviews commonly exceed the host's per-call deadline (Antigravity aborts an MCP
+# call after 3 minutes). Rather than losing the work, clink hands back a job handle
+# before that deadline and lets the caller poll for the finished result.
+DEFAULT_WAIT_SECONDS = 140
+MAX_WAIT_SECONDS = 165
+JOB_RESULT_TTL_SECONDS = 600
+
+
+@dataclass
+class _CLinkJob:
+    """Isolated state for one background CLI execution.
+
+    Every job carries its own request/client/role/material snapshot so that two
+    concurrent reviews (or a poll arriving while another job runs) can never leak
+    settings into each other through the shared tool instance.
+    """
+
+    job_id: str
+    cli_name: str
+    role_name: str
+    client_config: ResolvedCLIClient
+    role_config: ResolvedCLIRole
+    request: "CLinkRequest"
+    arguments: dict[str, Any]
+    model_context: Any
+    continuation_id: str | None
+    session_key: str
+    native_resume_supported: bool
+    created_at: float
+    prompt_text: str
+    system_prompt_text: str
+    resume_session_id: str | None
+    resume_prompt_text: str | None
+    files: list[str]
+    images: list[str]
+    task: "asyncio.Task[None] | None" = None
+    final_response_json: str | None = None
+    final_error_json: str | None = None
+    finalized: bool = False
+    cancelled: bool = False
+    completed_at: float | None = None
+
 
 class CLinkRequest(BaseModel):
     """Request model for clink tool."""
 
-    prompt: str = Field(..., description="Prompt forwarded to the target CLI.")
+    prompt: str | None = Field(
+        default=None,
+        description="Prompt forwarded to the target CLI. Required unless job_id is supplied.",
+    )
     cli_name: str | None = Field(
         default=None,
         description="Configured CLI client name to invoke. Defaults to the first configured CLI if omitted.",
@@ -49,6 +98,34 @@ class CLinkRequest(BaseModel):
     continuation_id: str | None = Field(
         default=None,
         description=COMMON_FIELD_DESCRIPTIONS["continuation_id"],
+    )
+    fresh_session: bool = Field(
+        default=False,
+        description=(
+            "When true, forces a brand-new CLI session for this turn even if the continuation_id "
+            "is bound to a resumable native CLI session. Omit continuation_id entirely to start a "
+            "brand-new conversation thread as well."
+        ),
+    )
+    job_id: str | None = Field(
+        default=None,
+        description=(
+            "Background job handle returned with status='in_progress'. Supply it alone to keep "
+            "waiting for the same execution; do not resend the prompt."
+        ),
+    )
+    wait_seconds: int | None = Field(
+        default=None,
+        ge=0,
+        le=MAX_WAIT_SECONDS,
+        description=(
+            "How long to wait for the CLI before returning status='in_progress' with a job_id "
+            f"(default {DEFAULT_WAIT_SECONDS}s, max {MAX_WAIT_SECONDS}s). 0 returns immediately."
+        ),
+    )
+    cancel_job: bool = Field(
+        default=False,
+        description="When used with job_id, terminates the running CLI process and discards its result.",
     )
 
 
@@ -71,6 +148,7 @@ class CLinkTool(SimpleTool):
         else:
             self._default_cli_name = self._cli_names[0] if self._cli_names else None
         self._active_system_prompt: str = ""
+        self._jobs: dict[str, _CLinkJob] = {}
         super().__init__()
 
     def get_name(self) -> str:
@@ -143,17 +221,45 @@ class CLinkTool(SimpleTool):
             "absolute_file_paths": SchemaBuilder.SIMPLE_FIELD_SCHEMAS["absolute_file_paths"],
             "images": SchemaBuilder.COMMON_FIELD_SCHEMAS["images"],
             "continuation_id": SchemaBuilder.COMMON_FIELD_SCHEMAS["continuation_id"],
+            "fresh_session": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "Force a brand-new CLI session even when continuation_id could resume an existing "
+                    "native CLI session (fresh_session=true)."
+                ),
+            },
+            "job_id": {
+                "type": "string",
+                "description": (
+                    "Background job handle returned with status='in_progress'. Pass it alone (no prompt) "
+                    "to keep waiting for the same execution until it finishes."
+                ),
+            },
+            "wait_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": MAX_WAIT_SECONDS,
+                "description": (
+                    f"Seconds to wait for the CLI before returning status='in_progress' with a job_id "
+                    f"(default {DEFAULT_WAIT_SECONDS}, max {MAX_WAIT_SECONDS}). 0 returns immediately."
+                ),
+            },
+            "cancel_job": {
+                "type": "boolean",
+                "default": False,
+                "description": "With job_id, terminate the running CLI process and discard its result.",
+            },
         }
 
         schema = {
             "type": "object",
             "properties": properties,
-            "required": ["prompt"],
+            # prompt/job_id are validated in execute(): a job_id poll intentionally sends
+            # no prompt, so neither can be marked required here.
+            "required": [],
             "additionalProperties": False,
         }
-
-        if len(self._cli_names) > 1:
-            schema["required"].append("cli_name")
 
         return schema
 
@@ -162,8 +268,19 @@ class CLinkTool(SimpleTool):
         return {}
 
     async def execute(self, arguments: dict[str, Any]) -> list[TextContent]:
-        self._current_arguments = arguments
+        # Drop finished jobs whose cached result has outlived the retention window.
+        self._cleanup_expired_jobs()
+
         request = self.get_request_model()(**arguments)
+
+        # Poll / cancel path: the execution was already started by an earlier call.
+        if request.job_id:
+            return await self._handle_existing_job(request)
+
+        if not request.prompt or not request.prompt.strip():
+            self._raise_tool_error("clink requires a non-empty 'prompt' when no job_id is supplied.")
+
+        self._current_arguments = arguments
 
         path_error = self._validate_file_paths(request)
         if path_error:
@@ -203,60 +320,372 @@ class CLinkTool(SimpleTool):
             logger.exception("Failed to prepare clink prompt")
             self._raise_tool_error(f"Failed to prepare prompt: {exc}")
 
-        agent = create_agent(client_config)
-        try:
-            result = await agent.run(
-                role=role_config,
-                prompt=prompt_text,
-                system_prompt=system_prompt_text if system_prompt_text.strip() else None,
-                files=absolute_file_paths,
-                images=images,
-            )
-        except CLIAgentError as exc:
-            metadata = self._build_error_metadata(client_config, exc)
-            self._raise_tool_error(
-                f"CLI '{client_config.name}' execution failed: {exc}",
-                metadata=metadata,
-            )
+        session_key = self._cli_session_key(client_config, role_config)
+        native_resume_supported = self._supports_native_resume(client_config)
+        resume_session_id: str | None = None
+        resume_prompt_text: str | None = None
 
-        metadata = self._build_success_metadata(client_config, role_config, result)
-        metadata = self._prune_metadata(metadata, client_config, reason="normal")
+        if continuation_id and native_resume_supported and not request.fresh_session:
+            resume_session_id = self._lookup_resume_session(continuation_id, session_key)
+            if resume_session_id:
+                raw_prompt = self._extract_incremental_prompt(arguments, request)
+                if raw_prompt:
+                    resume_prompt_text = self._prepare_resume_prompt(raw_prompt, absolute_file_paths)
+                else:
+                    # No clean incremental prompt available: fall back to the classic
+                    # full-history request rather than replaying history twice.
+                    logger.debug(
+                        "Clink resume skipped for %s: no incremental prompt available (thread %s)",
+                        client_config.name,
+                        continuation_id,
+                    )
+                    resume_session_id = None
 
-        content, metadata = self._apply_output_limit(
-            client_config,
-            result.parsed.content,
-            metadata,
+        job = _CLinkJob(
+            job_id=str(uuid.uuid4()),
+            cli_name=client_config.name,
+            role_name=role_config.name,
+            client_config=client_config,
+            role_config=role_config,
+            request=request,
+            arguments=dict(arguments),
+            model_context=arguments.get("_model_context"),
+            continuation_id=continuation_id,
+            session_key=session_key,
+            native_resume_supported=native_resume_supported,
+            created_at=time.monotonic(),
+            prompt_text=prompt_text,
+            system_prompt_text=system_prompt_text,
+            resume_session_id=resume_session_id,
+            resume_prompt_text=resume_prompt_text,
+            files=absolute_file_paths,
+            images=images,
         )
 
-        model_info = {
-            "provider": client_config.name,
-            "model_name": result.parsed.metadata.get("model_used"),
-        }
+        # Run detached so a host-side deadline cannot discard a long review: the task
+        # keeps going and its result is collected by a later job_id call.
+        job.task = asyncio.create_task(self._run_job(job))
+        self._jobs[job.job_id] = job
 
-        if continuation_id:
-            try:
-                self._record_assistant_turn(continuation_id, content, request, model_info)
-            except Exception:
-                logger.debug("Failed to record assistant turn for continuation %s", continuation_id, exc_info=True)
+        return await self._await_job(job, request.wait_seconds)
 
-        continuation_offer = self._create_continuation_offer(request, model_info)
-        if continuation_offer:
-            tool_output = self._create_continuation_offer_response(
-                content,
-                continuation_offer,
-                request,
-                model_info,
+    # ------------------------------------------------------------------
+    # Background job orchestration
+    # ------------------------------------------------------------------
+
+    def _cleanup_expired_jobs(self) -> None:
+        now = time.monotonic()
+        for job_id, job in list(self._jobs.items()):
+            if job.completed_at is not None and now - job.completed_at > JOB_RESULT_TTL_SECONDS:
+                self._jobs.pop(job_id, None)
+
+    async def _handle_existing_job(self, request: CLinkRequest) -> list[TextContent]:
+        job = self._jobs.get(request.job_id or "")
+        if job is None:
+            self._raise_tool_error(
+                f"Unknown clink job_id '{request.job_id}'. It may have expired (results are kept for "
+                f"{JOB_RESULT_TTL_SECONDS}s) or the PAL MCP server was restarted; start a new review instead."
             )
-            tool_output.metadata = self._merge_metadata(tool_output.metadata, metadata)
-        else:
-            tool_output = ToolOutput(
-                status="success",
-                content=content,
+
+        if request.cancel_job:
+            return await self._cancel_job(job)
+
+        return await self._await_job(job, request.wait_seconds)
+
+    async def _cancel_job(self, job: _CLinkJob) -> list[TextContent]:
+        job.cancelled = True
+        task = job.task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.debug("Background clink job %s raised while cancelling", job.job_id, exc_info=True)
+
+        if not job.finalized:
+            job.finalized = True
+            job.completed_at = time.monotonic()
+
+        output = ToolOutput(
+            status="success",
+            content=f"clink job {job.job_id} was cancelled.",
+            content_type="text",
+            metadata={"tool_name": "clink", "job_id": job.job_id, "cancelled": True, "cli_name": job.cli_name},
+        )
+        # Cache the notice so later polls of the same handle stay idempotent instead
+        # of failing as if the job had vanished.
+        job.final_response_json = output.model_dump_json()
+        job.final_error_json = None
+        return [TextContent(type="text", text=job.final_response_json)]
+
+    async def _await_job(self, job: _CLinkJob, wait_seconds: int | None) -> list[TextContent]:
+        if job.finalized:
+            return self._job_result_payload(job)
+
+        effective_wait = DEFAULT_WAIT_SECONDS if wait_seconds is None else max(0, min(wait_seconds, MAX_WAIT_SECONDS))
+
+        if effective_wait > 0 and job.task is not None:
+            try:
+                # shield() is essential: a host-side timeout must not cancel the task.
+                await asyncio.wait_for(asyncio.shield(job.task), timeout=effective_wait)
+            except asyncio.TimeoutError:
+                pass
+
+        if job.finalized:
+            return self._job_result_payload(job)
+
+        return self._in_progress_payload(job)
+
+    def _job_result_payload(self, job: _CLinkJob) -> list[TextContent]:
+        if job.final_error_json:
+            raise ToolExecutionError(job.final_error_json)
+        if job.final_response_json:
+            return [TextContent(type="text", text=job.final_response_json)]
+        self._raise_tool_error(f"clink job {job.job_id} finished without a result.")
+
+    def _in_progress_payload(self, job: _CLinkJob) -> list[TextContent]:
+        elapsed = round(time.monotonic() - job.created_at, 1)
+        output = ToolOutput(
+            status="in_progress",
+            content=(
+                f"CLI '{job.cli_name}' is still running after {elapsed}s. Call clink with "
+                f"job_id='{job.job_id}' to keep waiting for the same execution; do not resend the prompt."
+            ),
+            content_type="text",
+            metadata={
+                "tool_name": "clink",
+                "job_id": job.job_id,
+                "cli_name": job.cli_name,
+                "role": job.role_name,
+                "elapsed_seconds": elapsed,
+            },
+        )
+        return [TextContent(type="text", text=output.model_dump_json())]
+
+    async def _run_job(self, job: _CLinkJob) -> None:
+        """Execute the CLI detached from any single MCP call and cache the result."""
+        agent = create_agent(job.client_config)
+        session_resumed = False
+
+        try:
+            if job.resume_session_id and job.resume_prompt_text is not None:
+                try:
+                    result = await agent.run(
+                        role=job.role_config,
+                        prompt=job.resume_prompt_text,
+                        system_prompt=None,
+                        files=job.files,
+                        images=job.images,
+                        resume_session_id=job.resume_session_id,
+                    )
+                    session_resumed = True
+                except CLIAgentError as resume_exc:
+                    logger.warning(
+                        "Clink failed to resume %s session %s (%s); retrying with a fresh session and full history",
+                        job.client_config.name,
+                        job.resume_session_id,
+                        resume_exc,
+                    )
+                    result = await agent.run(
+                        role=job.role_config,
+                        prompt=job.prompt_text,
+                        system_prompt=job.system_prompt_text if job.system_prompt_text.strip() else None,
+                        files=job.files,
+                        images=job.images,
+                    )
+            else:
+                result = await agent.run(
+                    role=job.role_config,
+                    prompt=job.prompt_text,
+                    system_prompt=job.system_prompt_text if job.system_prompt_text.strip() else None,
+                    files=job.files,
+                    images=job.images,
+                )
+        except asyncio.CancelledError:
+            job.cancelled = True
+            job.completed_at = time.monotonic()
+            raise
+        except CLIAgentError as exc:
+            metadata = self._build_error_metadata(job.client_config, exc)
+            error_output = ToolOutput(
+                status="error",
+                content=f"CLI '{job.client_config.name}' execution failed: {exc}",
                 content_type="text",
                 metadata=metadata,
             )
+            job.final_error_json = error_output.model_dump_json()
+            job.finalized = True
+            job.completed_at = time.monotonic()
+            return
+        except Exception as exc:
+            logger.exception("Unexpected failure in clink job %s", job.job_id)
+            error_output = ToolOutput(status="error", content=f"clink job failed: {exc}", content_type="text")
+            job.final_error_json = error_output.model_dump_json()
+            job.finalized = True
+            job.completed_at = time.monotonic()
+            return
 
-        return [TextContent(type="text", text=tool_output.model_dump_json())]
+        try:
+            job.final_response_json = self._build_job_output(job, result, session_resumed)
+        except Exception as exc:
+            logger.exception("Failed to assemble clink job %s output", job.job_id)
+            error_output = ToolOutput(status="error", content=f"clink job output assembly failed: {exc}", content_type="text")
+            job.final_error_json = error_output.model_dump_json()
+        finally:
+            job.finalized = True
+            job.completed_at = time.monotonic()
+
+    def _build_job_output(self, job: _CLinkJob, result: AgentOutput, session_resumed: bool) -> str:
+        """Convert a finished CLI run into the serialized tool response.
+
+        Multiple jobs may run concurrently on the same tool instance, so the shared
+        `_current_arguments` / `_model_context` scratch fields are swapped in and out
+        around this call instead of being left to whatever the last caller set.
+        """
+        saved_arguments = getattr(self, "_current_arguments", None)
+        saved_model_context = getattr(self, "_model_context", None)
+        self._current_arguments = job.arguments
+        self._model_context = job.model_context
+
+        try:
+            metadata = self._build_success_metadata(job.client_config, job.role_config, result)
+            metadata["session_resumed"] = session_resumed
+            metadata = self._prune_metadata(metadata, job.client_config, reason="normal")
+
+            content, metadata = self._apply_output_limit(
+                job.client_config,
+                result.parsed.content,
+                metadata,
+            )
+
+            model_info = {
+                "provider": job.client_config.name,
+                "model_name": result.parsed.metadata.get("model_used"),
+            }
+
+            if job.continuation_id:
+                try:
+                    self._record_assistant_turn(job.continuation_id, content, job.request, model_info)
+                except Exception:
+                    logger.debug(
+                        "Failed to record assistant turn for continuation %s",
+                        job.continuation_id,
+                        exc_info=True,
+                    )
+
+            continuation_offer = self._create_continuation_offer(job.request, model_info)
+            if continuation_offer:
+                tool_output = self._create_continuation_offer_response(
+                    content,
+                    continuation_offer,
+                    job.request,
+                    model_info,
+                )
+                tool_output.metadata = self._merge_metadata(tool_output.metadata, metadata)
+            else:
+                tool_output = ToolOutput(
+                    status="success",
+                    content=content,
+                    content_type="text",
+                    metadata=metadata,
+                )
+
+            self._bind_cli_session(
+                client=job.client_config,
+                role=job.role_config,
+                native_resume_supported=job.native_resume_supported,
+                continuation_id=job.continuation_id,
+                continuation_offer=continuation_offer,
+                session_key=job.session_key,
+                result=result,
+            )
+
+            return tool_output.model_dump_json()
+        finally:
+            self._current_arguments = saved_arguments
+            self._model_context = saved_model_context
+
+    # ------------------------------------------------------------------
+    # Native CLI session reuse helpers
+    # ------------------------------------------------------------------
+
+    def _supports_native_resume(self, client: ResolvedCLIClient) -> bool:
+        """Whether the CLI can resume its own session id (currently Claude only)."""
+        runner_name = (client.runner or client.name or "").lower()
+        return runner_name == "claude"
+
+    def _cli_session_key(self, client: ResolvedCLIClient, role: ResolvedCLIRole) -> str:
+        """Key isolating native sessions per CLI client and role."""
+        return f"{client.name}:{role.name}"
+
+    def _lookup_resume_session(self, thread_id: str, session_key: str) -> str | None:
+        try:
+            from utils.conversation_memory import get_thread_cli_session
+
+            return get_thread_cli_session(thread_id, session_key)
+        except Exception:
+            logger.debug("Failed to look up CLI session for thread %s", thread_id, exc_info=True)
+            return None
+
+    def _extract_incremental_prompt(self, arguments: dict[str, Any], request: CLinkRequest) -> str | None:
+        """Return the current turn's prompt only, without reconstructed history."""
+        raw_prompt = arguments.get("_raw_prompt")
+        if isinstance(raw_prompt, str) and raw_prompt.strip():
+            return raw_prompt.strip()
+
+        prompt = request.prompt or ""
+        if "=== CONVERSATION HISTORY ===" in prompt:
+            # History was injected but the original input is unavailable: refuse to
+            # resume with a duplicated history prompt.
+            return None
+        return prompt.strip() or None
+
+    def _prepare_resume_prompt(self, raw_prompt: str, files: list[str]) -> str:
+        """Assemble a minimal prompt for a resumed native CLI session."""
+        sections: list[str] = [raw_prompt.strip()]
+        file_section = self._format_file_references(files)
+        if file_section:
+            sections.append("=== FILE REFERENCES ===\n" + file_section)
+        return "\n\n".join(section for section in sections if section)
+
+    def _bind_cli_session(
+        self,
+        *,
+        client: ResolvedCLIClient,
+        role: ResolvedCLIRole,
+        native_resume_supported: bool,
+        continuation_id: str | None,
+        continuation_offer: dict[str, Any] | None,
+        session_key: str,
+        result: AgentOutput,
+    ) -> None:
+        """Persist the CLI-reported session id for later native resumption."""
+        if not native_resume_supported:
+            return
+
+        active_thread_id = continuation_id or (continuation_offer.get("continuation_id") if continuation_offer else None)
+        if not active_thread_id:
+            return
+
+        new_session_id = result.parsed.metadata.get("session_id")
+        if not isinstance(new_session_id, str) or not new_session_id:
+            return
+
+        try:
+            from utils.conversation_memory import set_thread_cli_session
+
+            if set_thread_cli_session(active_thread_id, session_key, new_session_id):
+                logger.debug(
+                    "Bound %s session %s to thread %s (%s)",
+                    client.name,
+                    new_session_id,
+                    active_thread_id,
+                    session_key,
+                )
+        except Exception:
+            logger.debug("Failed to bind CLI session for thread %s", active_thread_id, exc_info=True)
 
     async def prepare_prompt(self, request) -> str:
         client_config = self._registry.get_client(request.cli_name)
@@ -439,11 +868,12 @@ class CLinkTool(SimpleTool):
         raise ToolExecutionError(error_output.model_dump_json())
 
     def _agent_capabilities_guidance(self) -> str:
+        # 中性表述：不暴露具体 CLI / 宿主身份，避免污染去身份化评审场景
         return (
-            "You are operating through the Gemini CLI agent. You have access to your full suite of "
-            "CLI capabilities—including launching web searches, reading files, and using any other "
-            "available tools. Gather current information yourself and deliver the final answer without "
-            "asking the PAL MCP host to perform searches or file reads."
+            "You are operating through an external CLI agent. You have access to your configured "
+            "CLI capabilities—such as reading files and using available tools. "
+            "Gather needed information yourself and deliver the final answer without "
+            "asking the host to perform searches or file reads."
         )
 
     def _format_file_references(self, files: list[str]) -> str:

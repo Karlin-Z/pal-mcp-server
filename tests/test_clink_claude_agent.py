@@ -42,7 +42,7 @@ def claude_agent():
     return ClaudeAgent(client), role
 
 
-async def _run_agent_with_process(monkeypatch, agent, role, process, *, system_prompt="System prompt"):
+async def _run_agent_with_process(monkeypatch, agent, role, process, *, system_prompt="System prompt", resume_session_id=None):
     async def fake_create_subprocess_exec(*_args, **_kwargs):
         return process
 
@@ -58,6 +58,7 @@ async def _run_agent_with_process(monkeypatch, agent, role, process, *, system_p
         system_prompt=system_prompt,
         files=[],
         images=[],
+        resume_session_id=resume_session_id,
     )
 
 
@@ -79,6 +80,37 @@ async def test_claude_agent_injects_system_prompt(monkeypatch, claude_agent):
     assert "--append-system-prompt" in result.sanitized_command
     idx = result.sanitized_command.index("--append-system-prompt")
     assert result.sanitized_command[idx + 1] == "System prompt"
+    assert process.stdin_data.decode().startswith("Respond with 42")
+
+
+@pytest.mark.asyncio
+async def test_claude_agent_resume_session_flag(monkeypatch, claude_agent):
+    agent, role = claude_agent
+    stdout_payload = json.dumps(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "42",
+            "session_id": "sess-123",
+        }
+    ).encode()
+    process = DummyProcess(stdout=stdout_payload)
+
+    result = await _run_agent_with_process(
+        monkeypatch,
+        agent,
+        role,
+        process,
+        resume_session_id="sess-123",
+    )
+
+    assert ["--resume", "sess-123"] == result.sanitized_command[
+        result.sanitized_command.index("--resume") : result.sanitized_command.index("--resume") + 2
+    ]
+    # Resumed sessions reuse the recorded system prompt snapshot, so it must not be
+    # appended again (that would invalidate the cached prefix).
+    assert "--append-system-prompt" not in result.sanitized_command
     assert process.stdin_data.decode().startswith("Respond with 42")
 
 
@@ -109,3 +141,103 @@ async def test_claude_agent_propagates_unparseable_output(monkeypatch, claude_ag
 
     with pytest.raises(CLIAgentError):
         await _run_agent_with_process(monkeypatch, agent, role, process)
+
+
+def test_claude_agent_mirrors_user_settings_env(monkeypatch, tmp_path, claude_agent):
+    """Proxy/timezone switches live in ~/.claude/settings.json and must reach the CLI."""
+    agent, _role = claude_agent
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(
+        json.dumps(
+            {
+                "env": {
+                    "HTTP_PROXY": "http://127.0.0.1:18080",
+                    "https_proxy": "http://127.0.0.1:18080",
+                    "NODE_USE_ENV_PROXY": "1",
+                    "TZ": "Asia/Tokyo",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("clink.agents.claude.CLAUDE_SETTINGS_PATH", settings_path)
+
+    env = agent._build_environment()
+
+    assert env["HTTP_PROXY"] == "http://127.0.0.1:18080"
+    assert env["https_proxy"] == "http://127.0.0.1:18080"
+    assert env["NODE_USE_ENV_PROXY"] == "1"
+    assert env["TZ"] == "Asia/Tokyo"
+
+
+def test_claude_agent_client_env_overrides_user_settings(monkeypatch, tmp_path, claude_agent):
+    """An explicit PAL override must win over the mirrored user settings."""
+    agent, role = claude_agent
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(
+        json.dumps({"env": {"HTTP_PROXY": "http://127.0.0.1:18080", "TZ": "Asia/Tokyo"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("clink.agents.claude.CLAUDE_SETTINGS_PATH", settings_path)
+
+    agent.client = agent.client.model_copy(update={"env": {"HTTP_PROXY": "http://127.0.0.1:9999"}})
+
+    env = agent._build_environment()
+
+    assert env["HTTP_PROXY"] == "http://127.0.0.1:9999"
+    # Fields not overridden are still mirrored from the user settings.
+    assert env["TZ"] == "Asia/Tokyo"
+
+
+def test_claude_agent_tolerates_broken_settings_file(monkeypatch, tmp_path, claude_agent):
+    """A broken settings file must not break reviews; fall back to the inherited env."""
+    agent, _role = claude_agent
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text("{not valid json", encoding="utf-8")
+    monkeypatch.setattr("clink.agents.claude.CLAUDE_SETTINGS_PATH", settings_path)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:18080")
+
+    env = agent._build_environment()
+
+    assert env["HTTP_PROXY"] == "http://127.0.0.1:18080"
+
+
+@pytest.mark.asyncio
+async def test_base_agent_kills_process_when_cancelled(monkeypatch, claude_agent):
+    """Cancelling a background job must not leave the CLI running and billing."""
+    agent, role = claude_agent
+
+    class HangingProcess:
+        def __init__(self):
+            self.returncode = None
+            self.killed = False
+            self._killed_event = asyncio.Event()
+
+        async def communicate(self, input_data=None):
+            if input_data is not None:
+                await self._killed_event.wait()
+            return b"", b""
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+            self._killed_event.set()
+
+    process = HangingProcess()
+
+    async def fake_create_subprocess_exec(*_args, **_kwargs):
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    task = asyncio.create_task(
+        agent.run(role=role, prompt="Respond with 42", system_prompt=None, files=[], images=[])
+    )
+    await asyncio.sleep(0.05)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert process.killed is True

@@ -1,9 +1,11 @@
+import asyncio
 import json
 
 import pytest
 
 from clink import get_registry
 from clink.agents import AgentOutput
+from clink.agents.base import CLIAgentError
 from clink.parsers.base import ParsedCLIResponse
 from tools.clink import MAX_RESPONSE_CHARS, CLinkTool
 
@@ -185,3 +187,359 @@ async def test_clink_tool_truncates_without_summary(monkeypatch):
     assert metadata.get("output_truncated") is True
     assert metadata.get("events_removed_for_normal") is True
     assert metadata.get("output_original_length") == len(long_text)
+
+
+# ---------------------------------------------------------------------------
+# Native Claude session reuse (--resume) and fresh-session escape hatch
+# ---------------------------------------------------------------------------
+
+
+def _claude_agent_output(*, content="ok", session_id=None):
+    metadata = {"model_used": "claude-sonnet-5-5"}
+    if session_id:
+        metadata["session_id"] = session_id
+    return AgentOutput(
+        parsed=ParsedCLIResponse(content=content, metadata=metadata),
+        sanitized_command=["claude", "--print"],
+        returncode=0,
+        stdout="{}",
+        stderr="",
+        duration_seconds=0.1,
+        parser_name="claude_json",
+        output_file_content=None,
+    )
+
+
+class _RecordingClaudeAgent:
+    """Test double that records kwargs and mimics a Claude CLI session."""
+
+    def __init__(self, *, fail_on_resume=False):
+        self.calls = []
+        self.session_counter = 0
+        self.fail_on_resume = fail_on_resume
+
+    async def run(self, **kwargs):
+        self.calls.append(kwargs)
+        if kwargs.get("resume_session_id") and self.fail_on_resume:
+            self.fail_on_resume = False
+            raise CLIAgentError("resume failed: session not found")
+
+        self.session_counter += 1
+        return _claude_agent_output(session_id=f"claude-sess-{self.session_counter}")
+
+
+async def _start_claude_thread(tool, agent, monkeypatch):
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: agent)
+    result = await tool.execute(
+        {
+            "prompt": "Initial review request",
+            "cli_name": "claude",
+            "role": "codereviewer",
+            "absolute_file_paths": [],
+            "images": [],
+        }
+    )
+    payload = json.loads(result[0].text)
+    return payload["continuation_offer"]["continuation_id"]
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_claude_native_session_resume(monkeypatch):
+    tool = CLinkTool()
+    agent = _RecordingClaudeAgent()
+    continuation_id = await _start_claude_thread(tool, agent, monkeypatch)
+
+    # Fresh thread: no native resume, new session id gets bound.
+    assert agent.calls[0].get("resume_session_id") is None
+
+    enhanced_prompt = (
+        "=== CONVERSATION HISTORY ===\n--- Turn 1 (Agent) ---\nInitial review request\n\n"
+        "=== NEW USER INPUT ===\nFollow-up question"
+    )
+    result = await tool.execute(
+        {
+            "prompt": enhanced_prompt,
+            "_raw_prompt": "Follow-up question",
+            "cli_name": "claude",
+            "role": "codereviewer",
+            "continuation_id": continuation_id,
+            "absolute_file_paths": [],
+            "images": [],
+        }
+    )
+    payload = json.loads(result[0].text)
+    metadata = payload.get("metadata", {})
+
+    second_call = agent.calls[1]
+    assert second_call["resume_session_id"] == "claude-sess-1"
+    assert "=== CONVERSATION HISTORY ===" not in second_call["prompt"]
+    assert second_call["prompt"].startswith("Follow-up question")
+    # Resumed session must not re-append the system prompt.
+    assert second_call["system_prompt"] is None
+    assert metadata["session_resumed"] is True
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_claude_fresh_session_override(monkeypatch):
+    from utils.conversation_memory import get_thread_cli_session
+
+    tool = CLinkTool()
+    agent = _RecordingClaudeAgent()
+    continuation_id = await _start_claude_thread(tool, agent, monkeypatch)
+
+    result = await tool.execute(
+        {
+            "prompt": "=== CONVERSATION HISTORY ===\nold\n\n=== NEW USER INPUT ===\nStart over",
+            "_raw_prompt": "Start over",
+            "cli_name": "claude",
+            "role": "codereviewer",
+            "continuation_id": continuation_id,
+            "fresh_session": True,
+            "absolute_file_paths": [],
+            "images": [],
+        }
+    )
+    payload = json.loads(result[0].text)
+    metadata = payload.get("metadata", {})
+
+    assert agent.calls[1].get("resume_session_id") is None
+    assert metadata["session_resumed"] is False
+    # The new session id replaces the previous binding for the same thread/session key.
+    assert get_thread_cli_session(continuation_id, "claude:codereviewer") == "claude-sess-2"
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_claude_resume_role_isolation(monkeypatch):
+    tool = CLinkTool()
+    agent = _RecordingClaudeAgent()
+    continuation_id = await _start_claude_thread(tool, agent, monkeypatch)
+
+    result = await tool.execute(
+        {
+            "prompt": "Different role request",
+            "cli_name": "claude",
+            "role": "default",
+            "continuation_id": continuation_id,
+            "absolute_file_paths": [],
+            "images": [],
+        }
+    )
+    json.loads(result[0].text)
+
+    # Sessions are keyed per client+role, so a new role must not reuse the old session.
+    assert agent.calls[1].get("resume_session_id") is None
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_claude_resume_fallback_on_error(monkeypatch):
+    from utils.conversation_memory import get_thread_cli_session
+
+    tool = CLinkTool()
+    agent = _RecordingClaudeAgent(fail_on_resume=True)
+    continuation_id = await _start_claude_thread(tool, agent, monkeypatch)
+
+    result = await tool.execute(
+        {
+            "prompt": "=== CONVERSATION HISTORY ===\nold\n\n=== NEW USER INPUT ===\nFollow-up",
+            "_raw_prompt": "Follow-up",
+            "cli_name": "claude",
+            "role": "codereviewer",
+            "continuation_id": continuation_id,
+            "absolute_file_paths": [],
+            "images": [],
+        }
+    )
+    payload = json.loads(result[0].text)
+    metadata = payload.get("metadata", {})
+
+    assert len(agent.calls) == 3
+    assert agent.calls[1]["resume_session_id"] == "claude-sess-1"
+    # Fallback retries with the full reconstructed prompt and no native resume.
+    assert agent.calls[2].get("resume_session_id") is None
+    assert "=== CONVERSATION HISTORY ===" in agent.calls[2]["prompt"]
+    assert metadata["session_resumed"] is False
+    assert get_thread_cli_session(continuation_id, "claude:codereviewer") == "claude-sess-2"
+
+
+# ---------------------------------------------------------------------------
+# Background job handoff (host deadline protection)
+# ---------------------------------------------------------------------------
+
+
+def _slow_agent_factory(*, delay=0.25, content="Slow review finished"):
+    async def run(self, **kwargs):
+        await asyncio.sleep(delay)
+        return AgentOutput(
+            parsed=ParsedCLIResponse(content=content, metadata={"model_used": "gemini-2.5-pro"}),
+            sanitized_command=["gemini", "-o", "json"],
+            returncode=0,
+            stdout=json.dumps({"response": content}),
+            stderr="",
+            duration_seconds=delay,
+            parser_name="gemini_json",
+            output_file_content=None,
+        )
+
+    return type("SlowAgent", (), {"run": run})
+
+
+async def _poll_until_done(tool, job_id, *, attempts=60):
+    payload = None
+    for _ in range(attempts):
+        results = await tool.execute({"job_id": job_id, "wait_seconds": 1})
+        payload = json.loads(results[0].text)
+        if payload["status"] != "in_progress":
+            return payload
+        await asyncio.sleep(0.05)
+    return payload
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_hands_back_job_id_when_cli_is_slow(monkeypatch):
+    tool = CLinkTool()
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: _slow_agent_factory()())
+
+    results = await tool.execute(
+        {
+            "prompt": "Review the deployment change",
+            "cli_name": "gemini",
+            "role": "default",
+            "wait_seconds": 0,
+            "absolute_file_paths": [],
+            "images": [],
+        }
+    )
+    payload = json.loads(results[0].text)
+
+    assert payload["status"] == "in_progress"
+    metadata = payload["metadata"]
+    assert metadata["cli_name"] == "gemini"
+    job_id = metadata["job_id"]
+    assert job_id
+
+    finished = await _poll_until_done(tool, job_id)
+    assert finished["status"] in {"success", "continuation_available"}
+    assert "Slow review finished" in finished["content"]
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_job_result_is_cached_for_repeat_polls(monkeypatch):
+    tool = CLinkTool()
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: _slow_agent_factory(delay=0.05)())
+
+    first = await tool.execute({"prompt": "Review", "cli_name": "gemini", "role": "default", "wait_seconds": 0})
+    job_id = json.loads(first[0].text)["metadata"]["job_id"]
+
+    finished = await _poll_until_done(tool, job_id)
+    assert finished["status"] in {"success", "continuation_available"}
+
+    # The same handle keeps returning the cached payload without re-running the CLI.
+    again = await tool.execute({"job_id": job_id})
+    repeat = json.loads(again[0].text)
+    assert repeat["content"] == finished["content"]
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_job_cancel_stops_running_cli(monkeypatch):
+    tool = CLinkTool()
+    cancelled = asyncio.Event()
+
+    class CancellableAgent:
+        async def run(self, **kwargs):
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: CancellableAgent())
+
+    started = await tool.execute({"prompt": "Review", "cli_name": "gemini", "role": "default", "wait_seconds": 0})
+    job_id = json.loads(started[0].text)["metadata"]["job_id"]
+
+    # Let the background task actually enter the CLI call before cancelling it.
+    await asyncio.sleep(0.05)
+
+    result = await tool.execute({"job_id": job_id, "cancel_job": True})
+    payload = json.loads(result[0].text)
+
+    assert payload["status"] == "success"
+    assert payload["metadata"]["cancelled"] is True
+    assert cancelled.is_set()
+
+    # Polling a cancelled job must not resurrect it.
+    after = json.loads((await tool.execute({"job_id": job_id}))[0].text)
+    assert after["metadata"].get("cancelled") is True
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_rejects_unknown_job_id():
+    from tools.shared.exceptions import ToolExecutionError
+
+    tool = CLinkTool()
+
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"job_id": "does-not-exist"})
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_requires_prompt_without_job_id():
+    from tools.shared.exceptions import ToolExecutionError
+
+    tool = CLinkTool()
+
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"cli_name": "gemini"})
+
+
+def test_clink_schema_exposes_job_controls():
+    tool = CLinkTool()
+    schema = tool.get_input_schema()
+
+    assert "job_id" in schema["properties"]
+    assert "wait_seconds" in schema["properties"]
+    assert "cancel_job" in schema["properties"]
+    # prompt cannot be required: a job_id poll intentionally omits it.
+    assert schema["required"] == []
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_background_job_binds_claude_session(monkeypatch):
+    """A slow Claude review that hands back a job_id must still bind --resume."""
+    from utils.conversation_memory import get_thread_cli_session
+
+    tool = CLinkTool()
+
+    class SlowClaudeAgent:
+        def __init__(self):
+            self.calls = []
+
+        async def run(self, **kwargs):
+            self.calls.append(kwargs)
+            await asyncio.sleep(0.2)
+            return _claude_agent_output(content="Slow but complete review", session_id="claude-slow-1")
+
+    agent = SlowClaudeAgent()
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: agent)
+
+    started = await tool.execute(
+        {
+            "prompt": "Initial review request",
+            "cli_name": "claude",
+            "role": "codereviewer",
+            "wait_seconds": 0,
+            "absolute_file_paths": [],
+            "images": [],
+        }
+    )
+    payload = json.loads(started[0].text)
+    assert payload["status"] == "in_progress"
+    job_id = payload["metadata"]["job_id"]
+
+    finished = await _poll_until_done(tool, job_id)
+    assert finished["status"] in {"success", "continuation_available"}
+    assert "Slow but complete review" in finished["content"]
+
+    continuation_id = finished["continuation_offer"]["continuation_id"]
+    # The detached run must persist the CLI session exactly like a synchronous one.
+    assert get_thread_cli_session(continuation_id, "claude:codereviewer") == "claude-slow-1"
