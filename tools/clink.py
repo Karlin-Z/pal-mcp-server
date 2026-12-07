@@ -277,9 +277,6 @@ class CLinkTool(SimpleTool):
         if request.job_id:
             return await self._handle_existing_job(request)
 
-        if not request.prompt or not request.prompt.strip():
-            self._raise_tool_error("clink requires a non-empty 'prompt' when no job_id is supplied.")
-
         self._current_arguments = arguments
 
         path_error = self._validate_file_paths(request)
@@ -300,7 +297,6 @@ class CLinkTool(SimpleTool):
         except KeyError as exc:
             self._raise_tool_error(str(exc))
 
-        absolute_file_paths = self.get_request_files(request)
         images = self.get_request_images(request)
         continuation_id = self.get_request_continuation_id(request)
 
@@ -313,6 +309,7 @@ class CLinkTool(SimpleTool):
         # only be a short pointer. Remember its contents before _prepare_prompt_for_role
         # consumes it (that path removes the file from the request).
         prompt_file_content: str | None = None
+        absolute_file_paths = self.get_request_files(request)
         if absolute_file_paths:
             try:
                 prompt_file_content, _ = self.handle_prompt_file(absolute_file_paths)
@@ -327,11 +324,15 @@ class CLinkTool(SimpleTool):
                 system_prompt=system_prompt_text,
                 include_system_prompt=include_system_prompt,
             )
+        except ToolExecutionError:
+            # Prompt validation already produced a structured tool error.
+            raise
         except Exception as exc:
             logger.exception("Failed to prepare clink prompt")
             self._raise_tool_error(f"Failed to prepare prompt: {exc}")
 
-        # prompt.txt was consumed above; keep the rest of the files for reference rendering.
+        # prompt.txt was consumed while assembling the message; keep the rest of the files
+        # for reference rendering and for the job's file references.
         remaining_files = self.get_request_files(request)
 
         session_key = self._cli_session_key(client_config, role_config)
@@ -779,6 +780,19 @@ class CLinkTool(SimpleTool):
         self._active_system_prompt = system_prompt
         try:
             user_content = self.handle_prompt_file_with_fallback(request).strip()
+            # An inline prompt may be omitted when the caller supplies prompt.txt, so the
+            # emptiness check happens after the file fallback had a chance to provide it.
+            if not user_content:
+                self._raise_tool_error("clink requires a non-empty 'prompt' when no job_id is supplied.")
+            # ``handle_prompt_file()`` reports updated files as ``None`` when prompt.txt was
+            # the only file, leaving ``absolute_file_paths`` untouched; drop prompt.txt so
+            # it is neither re-referenced below nor forwarded to the CLI.
+            current_files = self.get_request_files(request)
+            if any(Path(file_path).name == "prompt.txt" for file_path in current_files):
+                self.set_request_files(
+                    request,
+                    [file_path for file_path in current_files if Path(file_path).name != "prompt.txt"],
+                )
             guidance = self._agent_capabilities_guidance()
             file_section = self._format_file_references(self.get_request_files(request))
 
@@ -794,6 +808,10 @@ class CLinkTool(SimpleTool):
             return "\n\n".join(sections)
         finally:
             self._active_system_prompt = ""
+
+    def get_request_prompt(self, request: CLinkRequest) -> str:
+        """Return the inline prompt, or an empty string when only prompt.txt is used."""
+        return request.prompt or ""
 
     def _use_external_system_prompt(self, client: ResolvedCLIClient) -> bool:
         runner_name = (client.runner or client.name).lower()
